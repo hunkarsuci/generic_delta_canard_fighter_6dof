@@ -68,7 +68,11 @@ def run_closed_loop(
 
     Returns (t, x_history, u_achieved_history, u_cmd_history).
     """
-    n_steps = int(t_final / dt)
+    if not np.isfinite(dt) or dt <= 0 or not np.isfinite(t_final) or t_final < 0:
+        raise ValueError("dt must be positive and duration nonnegative, both finite")
+    n_steps = int(np.ceil(t_final / dt))
+    if n_steps and np.isclose((n_steps - 1) * dt, t_final, rtol=0, atol=1e-12):
+        n_steps -= 1
     n_states = len(x0)
     t = np.zeros(n_steps + 1)
     x_hist = np.zeros((n_steps + 1, n_states))
@@ -80,12 +84,13 @@ def run_closed_loop(
     x_hist[0] = x
 
     for i in range(n_steps):
-        t_i = i * dt
+        t_i = t[i]
+        step_dt = min(dt, t_final - t_i)
 
         # Compute virtual commands from controller
         ref = ref_fn(t_i)
         if isinstance(controller, AircraftPID):
-            virtual = controller.step(x, ref, dt)
+            virtual = controller.step(x, ref, step_dt)
             # Convert virtual [pitch, roll, yaw, throttle] to surface commands
             surface_cmd = allocate(
                 pitch_cmd=float(virtual[0]),
@@ -100,7 +105,7 @@ def run_closed_loop(
         u_cmd_hist[i] = surface_cmd
 
         # Apply actuator dynamics
-        achieved = actuators.step(surface_cmd, dt)
+        achieved = actuators.step(surface_cmd, step_dt)
         u_ach_hist[i] = achieved
 
         # Build control vector from achieved positions
@@ -116,12 +121,13 @@ def run_closed_loop(
         def deriv(t, x, control=control):
             return aircraft_dynamics(t, x, control, geo, fm)
 
-        x = rk4_step(deriv, t_i, x, dt)
+        x = rk4_step(deriv, t_i, x, step_dt)
         x_hist[i + 1] = x
-        t[i + 1] = t_i + dt
+        t[i + 1] = t_i + step_dt
 
-    u_cmd_hist[-1] = u_cmd_hist[-2]
-    u_ach_hist[-1] = u_ach_hist[-2]
+    if n_steps:
+        u_cmd_hist[-1] = u_cmd_hist[-2]
+        u_ach_hist[-1] = u_ach_hist[-2]
 
     return t, x_hist, u_ach_hist, u_cmd_hist
 
@@ -153,7 +159,7 @@ def compute_metrics(
         # Find last crossing into the band
         for i in range(len(within) - 1, -1, -1):
             if not within[i]:
-                return min((i + 1) * dt, t[-1])
+                return float(t[min(i + 1, len(t) - 1)])
         return 0.0
 
     def _overshoot(signal: np.ndarray, target: float) -> float:
@@ -168,7 +174,7 @@ def compute_metrics(
         return float(np.mean(np.abs(tail - target)))
 
     # Control energy proxy
-    control_energy = float(np.sum(np.diff(u, axis=0) ** 2) / dt)
+    control_energy = float(np.sum(np.diff(u, axis=0) ** 2 / np.diff(t)[:, None]))
 
     # Saturation
     sat_duration = 0.0  # simplified
